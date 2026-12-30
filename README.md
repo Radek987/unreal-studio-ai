@@ -42,7 +42,7 @@ Podpora je dobrovolná a neovlivňuje dostupnost projektu.
 
 ## Licence a veřejné vydání
 
-Projekt je licencovaný pod licencí MIT; viz soubor [`LICENSE`](LICENSE). Autor by měl před veřejnou publikací doplnit údaj o držiteli autorských práv namísto zástupného textu.
+Projekt je licencovaný pod licencí MIT; viz soubor [`LICENSE`](LICENSE). Copyright je evidovaný pro `Radek987`.
 
 ## Soubory a lokální údaje
 
