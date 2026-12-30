@@ -23,6 +23,22 @@ interface JsonRpcRequest {
 
 const execFileAsync = promisify(execFile);
 const MCP_PROTOCOL_VERSION = '2025-03-26';
+const PYTHON3_COMMAND_RE = /^(\s*)(?:&\s*)?python3(?:\.exe)?(?=\s|$)/i;
+
+export function normalizePython3Command(command: string, executablePath: string): string | null {
+  const match = command.match(PYTHON3_COMMAND_RE);
+  if (!match) return null;
+  const quotedExecutable = `'${executablePath.replaceAll("'", "''")}'`;
+  return `${match[1]}& ${quotedExecutable}${command.slice(match[0].length)}`;
+}
+
+export function getPythonLauncherAdvice(command: string, errorText: string): string | null {
+  const invokesPython = /(?:^|[\s;&|])(?:python(?:3)?(?:\.exe)?|py(?:\.exe)?)(?=\s|$)/i.test(command);
+  const launcherNotFound =
+    /python nebyl nalezen|python was not found|(?:python(?:3)?|py)(?:\.exe)?\s*:\s*the term.*not recognized|(?:python(?:3)?|py)(?:\.exe)?.{0,80}(?:not found|not recognized|could not be found)|(?:not found|not recognized).{0,80}(?:python(?:3)?|py)/i.test(errorText);
+  if (!invokesPython || !launcherNotFound) return null;
+  return 'Python 3 could not be launched. On Windows, use `python` or `py -3`; `python3` may resolve to a broken Microsoft Store WindowsApps alias. Check with `python -c "import sys; print(sys.executable)"` or `py -3 -c "import sys; print(sys.executable)". If neither works, ask the user to install or configure Python; do not install it or change PATH automatically.';
+}
 
 export const STUDIO_TOOLS = [
   {
@@ -550,7 +566,7 @@ export const STUDIO_TOOLS = [
   {
     name: 'shell_exec',
     description:
-      'Run a PowerShell command on the local Windows PC (git, file checks, non-UE scripts). AGENT mode only. BLOCKED from launching UnrealEditor.exe / UnrealEditor-Cmd.exe — always control the single live editor via ue_list_toolsets / ue_describe_toolsets / ue_describe_tools / ue_call_tool.',
+      'Run a PowerShell command on the local Windows PC (git, file checks, Python project/file work, and other non-UE scripts). For Python 3 use `python` or `py -3`, not `python3` (which may resolve to a broken Microsoft Store WindowsApps alias); detect the interpreter with `python -c "import sys; print(sys.executable)"` or `py -3 -c "import sys; print(sys.executable)"` and use that path for later scripts. If neither works, report it and ask the user to install/configure Python; do not install it or change PATH. AGENT mode only. BLOCKED from launching UnrealEditor.exe / UnrealEditor-Cmd.exe — always control the single live editor via ue_list_toolsets / ue_describe_toolsets / ue_describe_tools / ue_call_tool.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1546,20 +1562,43 @@ export class StudioMcpServer {
         const rawCwd = typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : baseDir;
         const cwd = path.isAbsolute(rawCwd) ? rawCwd : path.resolve(baseDir, rawCwd);
         const timeoutMs = Math.min(Math.max(Number(args.timeoutSeconds ?? 30), 1), 120) * 1000;
+        let commandToRun = command;
+        let usedPythonExecutable = false;
+        if (PYTHON3_COMMAND_RE.test(command)) {
+          const python = await this.findPython3Executable(cwd, timeoutMs);
+          if (!python.executable) {
+            const advice = getPythonLauncherAdvice(command, python.errors.join('\n'));
+            return {
+              isError: true,
+              summary: 'Python 3 interpreter unavailable',
+              data: {
+                ok: false,
+                exitCode: 127,
+                cwd,
+                stdout: '',
+                stderr: `${advice ?? 'Python 3 could not be found. Try `python` or `py -3`; if neither works, ask the user to install/configure Python. Do not install Python or change PATH automatically.'}${python.errors.length ? `\n\nLauncher checks:\n${python.errors.join('\n').slice(0, 4000)}` : ''}`,
+              },
+            };
+          }
+          commandToRun = normalizePython3Command(command, python.executable) ?? command;
+          usedPythonExecutable = true;
+        }
         try {
           const { stdout, stderr } = await execFileAsync(
             'powershell.exe',
-            ['-NoProfile', '-NonInteractive', '-Command', command],
+            ['-NoProfile', '-NonInteractive', '-Command', commandToRun],
             { cwd: fs.existsSync(cwd) ? cwd : undefined, timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 },
           );
           const out = stdout.length > 24_000 ? `${stdout.slice(0, 24_000)}\n... [truncated]` : stdout;
           const err = stderr.length > 8_000 ? `${stderr.slice(0, 8_000)}\n... [truncated]` : stderr;
           return {
-            summary: `Ran shell command (${command.slice(0, 48)}${command.length > 48 ? '…' : ''})`,
+            summary: `Ran shell command (${command.slice(0, 48)}${command.length > 48 ? '…' : ''})${usedPythonExecutable ? ' using detected Python 3' : ''}`,
             data: { ok: true, exitCode: 0, cwd, stdout: out, stderr: err },
           };
         } catch (e: unknown) {
           const errObj = e as { code?: number; stdout?: string; stderr?: string; message?: string };
+          const rawError = String(errObj.stderr ?? errObj.message ?? String(e));
+          const pythonAdvice = getPythonLauncherAdvice(command, `${rawError}\n${errObj.message ?? ''}`);
           return {
             isError: true,
             summary: `Command failed (exit ${errObj.code ?? 1})`,
@@ -1568,7 +1607,7 @@ export class StudioMcpServer {
               exitCode: typeof errObj.code === 'number' ? errObj.code : 1,
               cwd,
               stdout: String(errObj.stdout ?? '').slice(0, 16_000),
-              stderr: String(errObj.stderr ?? errObj.message ?? String(e)).slice(0, 8_000),
+              stderr: `${pythonAdvice ? `${pythonAdvice}\n\nOriginal error: ` : ''}${rawError}`.slice(0, 8_000),
             },
           };
         }
@@ -1577,6 +1616,30 @@ export class StudioMcpServer {
       default:
         return { isError: true, summary: `Unknown tool: ${toolName}`, data: { error: `Unknown studio tool: ${toolName}` } };
     }
+  }
+
+  private async findPython3Executable(
+    cwd: string,
+    timeoutMs: number,
+  ): Promise<{ executable?: string; errors: string[] }> {
+    const errors: string[] = [];
+    for (const launcher of ['python', 'py -3']) {
+      try {
+        const probe = `${launcher} -c "import sys; print(sys.executable); raise SystemExit(sys.version_info.major != 3)"`;
+        const { stdout } = await execFileAsync(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-Command', probe],
+          { cwd: fs.existsSync(cwd) ? cwd : undefined, timeout: Math.min(timeoutMs, 5000), maxBuffer: 16_000 },
+        );
+        const executable = stdout.trim().split(/\r?\n/).pop()?.trim();
+        if (executable) return { executable, errors };
+      } catch (err) {
+        const error = err as { code?: string | number; stderr?: string; message?: string };
+        if (error.code === 'ENOENT') throw err;
+        errors.push(String(error.stderr ?? error.message ?? err).slice(0, 1000));
+      }
+    }
+    return { errors };
   }
 }
 

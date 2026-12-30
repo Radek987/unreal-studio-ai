@@ -3,10 +3,44 @@ import type { LockGate } from './lockGate.js';
 import type { StudioBus } from './studioBus.js';
 import type { BotId } from './types.js';
 
-const READ_TOOL_RE =
-  /^(list_|describe_|get_|find_|search_|query_|read_|inspect_|check_|is_|view_|show_|dump_|fetch_|stat_|ping|help)/i;
+const READ_TOOL_VERBS = [
+  'list',
+  'describe',
+  'get',
+  'find',
+  'search',
+  'query',
+  'read',
+  'inspect',
+  'check',
+  'is',
+  'view',
+  'show',
+  'dump',
+  'fetch',
+  'stat',
+  'ping',
+  'help',
+];
+const MUTATING_READ_SUFFIX_RE =
+  /^(?:and|or)(?:create|add|set|save|delete|remove|update|mutate|spawn|execute|run|start|stop|open|close|ensure|load|import|export|apply|reset)/i;
 const COMPILE_TOOL_RE = /(compilelivecoding|livecoding.*compile|buildproject|hotreload|compile_blueprint)/i;
 const PIE_TOOL_RE = /(startpie|playineditor|beginplay|launchpie|start_pie|run_pie)/i;
+
+export function isReadOnlyUeToolName(toolName: string): boolean {
+  const bare = toolName.split(/[.:/]/).pop() ?? toolName;
+  for (const verb of READ_TOOL_VERBS) {
+    if (bare.length < verb.length || bare.slice(0, verb.length).toLowerCase() !== verb) continue;
+    if (bare.length === verb.length) return true;
+    const boundary = bare[verb.length];
+    const suffix = bare.slice(verb.length);
+    if (
+      (boundary === '_' || (boundary >= 'A' && boundary <= 'Z')) &&
+      !MUTATING_READ_SUFFIX_RE.test(suffix)
+    ) return true;
+  }
+  return false;
+}
 
 interface JsonRpcCall {
   jsonrpc?: string;
@@ -57,8 +91,7 @@ export class UeMcpGuardProxy {
     if (outer === 'list_toolsets' || outer === 'describe_toolsets' || outer === 'describe_tools') {
       return true;
     }
-    const bare = effectiveTool.split(/[.:/]/).pop() ?? effectiveTool;
-    return READ_TOOL_RE.test(bare);
+    return isReadOnlyUeToolName(effectiveTool);
   }
 
   async forward(

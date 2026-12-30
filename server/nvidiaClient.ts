@@ -66,16 +66,23 @@ export interface NvidiaChatOptions {
   onStream?: (evt: { delta?: string; thinkingDelta?: string; model?: string }) => void;
 }
 
-function splitThinking(raw: string): { thinking: string; visible: string } {
-  const parts: string[] = [];
+function splitThinking(raw: string): { visible: string } {
   const visible = raw
-    .replace(/<think>([\s\S]*?)<\/think>/gi, (_m, inner: string) => {
-      const t = inner.trim();
-      if (t) parts.push(t);
-      return '';
-    })
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
     .trim();
-  return { thinking: parts.join('\n\n'), visible };
+  return { visible };
+}
+
+function noVisibleAnswerMessage(finishReason: string | null, maxTokens: number): string {
+  if (finishReason === 'length') {
+    return `The provider reported finish_reason=length at the effective max_tokens budget of ${maxTokens}; no user-visible final answer was returned. Try a shorter request or lower reasoning effort.`;
+  }
+  const reason = finishReason ? ` (finish_reason=${finishReason})` : ' (finish_reason not provided)';
+  return `The provider returned no user-visible final answer${reason}. Token exhaustion was not confirmed. Try a shorter request or retry; internal reasoning was not included.`;
+}
+
+function truncationWarning(maxTokens: number): string {
+  return `\n\nNote: the provider reported finish_reason=length at the effective max_tokens budget of ${maxTokens}; this answer may be incomplete.`;
 }
 
 interface RawToolCall {
@@ -276,7 +283,7 @@ export class NvidiaClient {
         }
 
         let contentAcc = '';
-        let reasoningAcc = '';
+        let finishReason: string | null = null;
         const toolCallMap = new Map<number, { id?: string; function: { name: string; arguments: string } }>();
         const isSse = (resp.headers.get('content-type') ?? '').includes('text/event-stream');
 
@@ -298,6 +305,7 @@ export class NvidiaClient {
               try {
                 const chunk = JSON.parse(payloadStr) as {
                   choices?: Array<{
+                    finish_reason?: string | null;
                     delta?: {
                       content?: string | null;
                       reasoning_content?: string | null;
@@ -314,12 +322,10 @@ export class NvidiaClient {
                   totalIn += Number(chunk.usage.prompt_tokens ?? 0);
                   totalOut += Number(chunk.usage.completion_tokens ?? 0);
                 }
-                const delta = chunk.choices?.[0]?.delta;
+                const choice = chunk.choices?.[0];
+                if (typeof choice?.finish_reason === 'string') finishReason = choice.finish_reason;
+                const delta = choice?.delta;
                 if (!delta) continue;
-                if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
-                  reasoningAcc += delta.reasoning_content;
-                  opts.onStream({ thinkingDelta: delta.reasoning_content, model: activeModel });
-                }
                 if (typeof delta.content === 'string' && delta.content.length > 0) {
                   contentAcc += delta.content;
                   opts.onStream({ delta: delta.content, model: activeModel });
@@ -342,6 +348,7 @@ export class NvidiaClient {
         } else {
           const data = (await resp.json()) as {
             choices?: Array<{
+              finish_reason?: string | null;
               message?: {
                 content?: string | null;
                 reasoning_content?: string | null;
@@ -355,9 +362,10 @@ export class NvidiaClient {
           };
           totalIn += Number(data.usage?.prompt_tokens ?? 0);
           totalOut += Number(data.usage?.completion_tokens ?? 0);
-          const m0 = data.choices?.[0]?.message;
+          const choice = data.choices?.[0];
+          finishReason = typeof choice?.finish_reason === 'string' ? choice.finish_reason : null;
+          const m0 = choice?.message;
           contentAcc = typeof m0?.content === 'string' ? m0.content : '';
-          reasoningAcc = typeof m0?.reasoning_content === 'string' ? m0.reasoning_content : '';
           if (Array.isArray(m0?.tool_calls)) {
             m0.tool_calls.forEach((tc, i) => {
               toolCallMap.set(i, {
@@ -372,10 +380,6 @@ export class NvidiaClient {
           content: contentAcc || null,
           tool_calls: [...toolCallMap.values()],
         };
-        const reasoningRaw = reasoningAcc.trim();
-        if (reasoningRaw) {
-          opts?.onThinking?.(reasoningRaw.slice(0, 12000));
-        }
         const nativeCalls = msg.tool_calls;
 
         // 1. Native OpenAI function/tool calls
@@ -422,10 +426,7 @@ export class NvidiaClient {
         }
 
         const rawContent = (msg?.content ?? '').trim();
-        const { thinking, visible } = splitThinking(rawContent);
-        if (thinking && !reasoningRaw) {
-          opts?.onThinking?.(thinking.slice(0, 12000));
-        }
+        const { visible } = splitThinking(rawContent);
         const content = visible || rawContent;
 
         // 2. Fallback: model printed raw `{"tool": "...", "arguments": {...}}` as plain text
@@ -464,14 +465,19 @@ export class NvidiaClient {
           costUsd: 0,
           provider: 'nvidia',
         };
-        const fallbackFromReasoning =
-          !visible && (reasoningRaw || thinking)
-            ? `Model vyčerpal limit tokenů (${configuredMaxTokens}) v thinking fázi před napsáním finální odpovědi (uprav \`Max Tokens\` v Settings nebo prompt rozděl na menší kroky).\n\n**Ukázka thinking:**\n${(reasoningRaw || thinking).slice(0, 1200)}`
-            : '';
+        if (!visible) {
+          return {
+            ok: false,
+            text: '',
+            model: activeModel,
+            usage,
+            error: noVisibleAnswerMessage(finishReason, effectiveMaxTokens),
+          };
+        }
         return {
           ok: true,
-          text: visible || fallbackFromReasoning || '(Prázdná odpověď z NVIDIA API)',
-          model: bot.model,
+          text: finishReason === 'length' ? `${visible}${truncationWarning(effectiveMaxTokens)}` : visible,
+          model: activeModel,
           usage,
         };
       }
@@ -498,16 +504,22 @@ export class NvidiaClient {
         signal: AbortSignal.timeout(120000),
       });
       let finalText = 'Dosáhl jsem limitu 100 tool-call kroků. Zkus dotaz rozdělit na menší část.';
+      let finalFinishReason: string | null = null;
       if (finalResp.ok) {
         const finalData = (await finalResp.json()) as {
-          choices?: Array<{ message?: { content?: string | null } }>;
+          choices?: Array<{ message?: { content?: string | null }; finish_reason?: string | null }>;
           usage?: { prompt_tokens?: number; completion_tokens?: number };
         };
         totalIn += Number(finalData.usage?.prompt_tokens ?? 0);
         totalOut += Number(finalData.usage?.completion_tokens ?? 0);
+        finalFinishReason = typeof finalData.choices?.[0]?.finish_reason === 'string'
+          ? finalData.choices[0].finish_reason
+          : null;
         const raw = (finalData.choices?.[0]?.message?.content ?? '').trim();
         const { visible } = splitThinking(raw);
-        if (visible || raw) finalText = visible || raw;
+        finalText = visible
+          ? finalFinishReason === 'length' ? `${visible}${truncationWarning(4096)}` : visible
+          : noVisibleAnswerMessage(finalFinishReason, 4096);
       }
 
       return {
