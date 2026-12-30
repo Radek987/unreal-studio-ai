@@ -6,11 +6,260 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { generateUeErrorHint } from '../server/errorHints.js';
 import { analyzeMissionWav } from '../server/audioAnalyzer.js';
+import { createDefaultConfig } from '../server/config.js';
 import { startStudioServer } from '../server/index.js';
 import { LockGate } from '../server/lockGate.js';
 import { scanUeProject } from '../server/projectScanner.js';
-import { UeMcpGuardProxy } from '../server/mcpProxy.js';
-import { StudioMcpServer } from '../server/studioMcp.js';
+import { isReadOnlyUeToolName, UeMcpGuardProxy } from '../server/mcpProxy.js';
+import { NvidiaClient } from '../server/nvidiaClient.js';
+import { getPythonLauncherAdvice, normalizePython3Command, StudioMcpServer } from '../server/studioMcp.js';
+import { createDefaultBots } from '../server/bots.js';
+
+test('Windows Python 3 launcher guidance avoids the broken python3 alias', () => {
+  assert.equal(
+    normalizePython3Command('python3 --version', "C:\\Python's\\python.exe"),
+    "& 'C:\\Python''s\\python.exe' --version",
+  );
+  assert.equal(
+    normalizePython3Command('& python3 .\\script.py', 'C:\\Python\\python.exe'),
+    "& 'C:\\Python\\python.exe' .\\script.py",
+  );
+  assert.equal(normalizePython3Command('python --version', 'C:\\Python\\python.exe'), null);
+  assert.match(
+    getPythonLauncherAdvice('python3 --version', 'Python nebyl nalezen; spuštění z WindowsApps selhalo.') ?? '',
+    /use `python` or `py -3`.*WindowsApps.*do not install/i,
+  );
+  assert.equal(getPythonLauncherAdvice('python script.py', 'ModuleNotFoundError: No module named x'), null);
+});
+
+test('shell_exec rewrites python3 to a detected Python 3 executable', { skip: process.platform !== 'win32' }, async () => {
+  const fakeBus = { recordMcpLog() {} } as unknown as ConstructorParameters<typeof StudioMcpServer>[0];
+  const studio = new StudioMcpServer(fakeBus, new LockGate(), () => null);
+  const response = await studio.handleJsonRpc('director', {
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: {
+      name: 'shell_exec',
+      arguments: { command: 'python3 -c "import sys; print(sys.version); print(sys.executable)"' },
+    },
+  });
+  const body = response.body as {
+    result?: { isError?: boolean; content?: Array<{ text?: string }> };
+  };
+  const output = JSON.parse(body.result?.content?.[0]?.text ?? '{}') as {
+    ok?: boolean;
+    stdout?: string;
+    stderr?: string;
+  };
+  if (output.ok) {
+    assert.match(output.stdout ?? '', /^3\.\d/m);
+    assert.match(output.stdout ?? '', /python\.exe/i);
+    assert.doesNotMatch(output.stdout ?? '', /WindowsApps/i);
+  } else {
+    assert.match(output.stderr ?? '', /use `python` or `py -3`/i);
+  }
+});
+
+test('NVIDIA no-answer diagnostics require finish_reason evidence and never expose reasoning', async () => {
+  const requestedBudgets: number[] = [];
+  let responseIndex = 0;
+  const responses = [
+    {
+      finishReason: 'length',
+      content: null,
+      reasoning: 'private reasoning must not appear',
+      completionTokens: 24576,
+    },
+    {
+      finishReason: 'stop',
+      content: null,
+      reasoning: 'another private reasoning excerpt',
+      completionTokens: 300,
+    },
+    {
+      finishReason: 'length',
+      content: 'A partial user-facing answer.',
+      reasoning: 'streamed private reasoning',
+      completionTokens: 24576,
+    },
+    {
+      finishReason: 'tool_calls',
+      content: null,
+      reasoning: 'private tool-step reasoning',
+      completionTokens: 100,
+      toolCalls: [{ id: 'tool-1', function: { name: 'studio_status', arguments: '{}' } }],
+    },
+    {
+      finishReason: 'length',
+      content: null,
+      reasoning: 'private final-synthesis reasoning',
+      completionTokens: 4096,
+    },
+  ];
+  const mockNvidia = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const request = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { max_tokens?: number; stream?: boolean };
+    requestedBudgets.push(Number(request.max_tokens));
+    const response = responses[responseIndex++];
+    if (request.stream) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({
+        choices: [{ delta: { reasoning_content: response.reasoning } }],
+      })}\n\n`);
+      res.write(`data: ${JSON.stringify({
+        choices: [{ delta: { content: response.content }, finish_reason: response.finishReason }],
+        usage: { prompt_tokens: 20, completion_tokens: response.completionTokens },
+      })}\n\n`);
+      res.end('data: [DONE]\n\n');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      choices: [{
+        message: {
+          content: response.content,
+          reasoning_content: response.reasoning,
+          ...(response.toolCalls ? { tool_calls: response.toolCalls } : {}),
+        },
+        finish_reason: response.finishReason,
+      }],
+      usage: { prompt_tokens: 20, completion_tokens: response.completionTokens },
+    }));
+  });
+  await new Promise<void>((resolve) => mockNvidia.listen(0, '127.0.0.1', resolve));
+  const address = mockNvidia.address();
+  assert.ok(address && typeof address === 'object');
+
+  const config = {
+    ...createDefaultConfig(),
+    nvidiaApiKey: 'test-key',
+    nvidiaApiBaseUrl: `http://127.0.0.1:${address.port}/v1`,
+    modelMaxTokens: 8192,
+    modelMaxToolSteps: 1,
+    modelReasoningEffort: 'ultra' as const,
+  };
+  const client = new NvidiaClient(() => config);
+  const bot = createDefaultBots(config.defaultModel)[0];
+  bot.model = 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning';
+
+  try {
+    const thinkingEvents: string[] = [];
+    const capped = await client.chat(bot, [], 'No visible answer test.', {
+      onThinking: (thought) => thinkingEvents.push(thought),
+    });
+    assert.equal(capped.ok, false);
+    assert.match(capped.error ?? '', /finish_reason=length/);
+    assert.match(capped.error ?? '', /24576/);
+    assert.doesNotMatch(capped.error ?? '', /8192|private reasoning/);
+    assert.deepEqual(thinkingEvents, []);
+
+    const stopped = await client.chat(bot, [], 'Non-truncated empty answer test.', {
+      onThinking: (thought) => thinkingEvents.push(thought),
+    });
+    assert.equal(stopped.ok, false);
+    assert.match(stopped.error ?? '', /finish_reason=stop/);
+    assert.match(stopped.error ?? '', /Token exhaustion was not confirmed/);
+    assert.doesNotMatch(stopped.error ?? '', /private reasoning/);
+    assert.deepEqual(thinkingEvents, []);
+
+    const streamedEvents: Array<{ delta?: string; thinkingDelta?: string }> = [];
+    const streamed = await client.chat(bot, [], 'Partial streamed answer test.', {
+      onThinking: (thought) => thinkingEvents.push(thought),
+      onStream: (event) => streamedEvents.push(event),
+    });
+    assert.equal(streamed.ok, true);
+    assert.match(streamed.text, /^A partial user-facing answer\./);
+    assert.match(streamed.text, /finish_reason=length.*24576/);
+    assert.doesNotMatch(streamed.text, /streamed private reasoning/);
+    assert.equal(streamedEvents.some((event) => Boolean(event.thinkingDelta)), false);
+    assert.deepEqual(thinkingEvents, []);
+
+    const toolStep = await client.chat(bot, [], 'Tool step final synthesis test.', {
+      tools: [{
+        name: 'studio_status',
+        description: 'Read Studio status.',
+        inputSchema: { type: 'object', properties: {} },
+      }],
+      executeTool: async () => ({ ok: true, output: 'Status checked.' }),
+      onThinking: (thought) => thinkingEvents.push(thought),
+    });
+    assert.equal(toolStep.ok, true);
+    assert.match(toolStep.text, /finish_reason=length.*4096/);
+    assert.doesNotMatch(toolStep.text, /private (?:tool-step|final-synthesis) reasoning/);
+    assert.deepEqual(thinkingEvents, []);
+    assert.deepEqual(requestedBudgets, [24576, 24576, 24576, 24576, 4096]);
+  } finally {
+    await new Promise<void>((resolve, reject) => mockNvidia.close((err) => err ? reject(err) : resolve()));
+  }
+});
+
+test('UE read-only classifier recognizes PascalCase reads but not write-like compound names', () => {
+  assert.equal(isReadOnlyUeToolName('EditorToolset.EditorAppToolset.IsPIERunning'), true);
+  assert.equal(isReadOnlyUeToolName('EditorToolset.LevelToolset.GetCurrentLevel'), true);
+  assert.equal(isReadOnlyUeToolName('EditorToolset.LevelToolset.get_current_level'), true);
+  assert.equal(isReadOnlyUeToolName('EditorToolset.AssetToolset.GetOrCreateAsset'), false);
+  assert.equal(isReadOnlyUeToolName('EditorToolset.LevelToolset.SetCurrentLevel'), false);
+});
+
+test('UE proxy allows PascalCase status reads through a global lock and still blocks writes', async () => {
+  const forwardedTools: string[] = [];
+  const ueServer = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const payload = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+      method?: string;
+      params?: { arguments?: { tool_name?: string } };
+    };
+    if (payload.method === 'initialize') {
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'mcp-session-id': 'read-test-session',
+      });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26' } }));
+      return;
+    }
+    forwardedTools.push(String(payload.params?.arguments?.tool_name ?? ''));
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: 'false' }] } }));
+  });
+  await new Promise<void>((resolve) => ueServer.listen(0, '127.0.0.1', resolve));
+  const address = ueServer.address();
+  assert.ok(address && typeof address === 'object');
+
+  const fakeBus = { recordMcpLog() {} } as unknown as ConstructorParameters<typeof UeMcpGuardProxy>[0];
+  const gate = new LockGate();
+  gate.acquire('human-editor', 'global-editor', 'ue:editor', 'One unsaved package');
+  const proxy = new UeMcpGuardProxy(fakeBus, gate, () => `http://127.0.0.1:${address.port}/mcp`);
+  const makeCall = (id: number, toolName: string) => JSON.stringify({
+    jsonrpc: '2.0',
+    id,
+    method: 'tools/call',
+    params: {
+      name: 'call_tool',
+      arguments: {
+        toolset_name: 'EditorToolset.EditorAppToolset',
+        tool_name: toolName,
+        arguments: {},
+      },
+    },
+  });
+
+  try {
+    const read = await proxy.forward('qa-playtest', 'POST', makeCall(1, 'IsPIERunning'), {});
+    assert.equal(read.status, 200);
+    assert.deepEqual(forwardedTools, ['IsPIERunning']);
+
+    const write = await proxy.forward('qa-playtest', 'POST', makeCall(2, 'SetCurrentLevel'), {});
+    const writeJson = JSON.parse(write.body) as { result?: { isError?: boolean; content?: Array<{ text?: string }> } };
+    assert.equal(writeJson.result?.isError, true);
+    assert.match(writeJson.result?.content?.[0]?.text ?? '', /Global editor lock/);
+    assert.deepEqual(forwardedTools, ['IsPIERunning']);
+  } finally {
+    await new Promise<void>((resolve, reject) => ueServer.close((err) => err ? reject(err) : resolve()));
+  }
+});
 
 test('Studio MCP splits qualified UE tool names for the native call_tool wrapper', async () => {
   const forwardedPayloads: Array<{ params?: { arguments?: Record<string, unknown> } }> = [];
