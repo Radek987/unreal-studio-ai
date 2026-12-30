@@ -1,0 +1,31 @@
+node_modules/
+dist/
+dist-electron/
+
+.env
+.env.*
+!.env.example
+
+*.log
+*.tmp
+coverage/
+.vite/
+.cache/
+.vs/
+*.sln
+
+.DS_Store
+Thumbs.db
+
+# Local Unreal Studio runtime and generated data
+.unreal-studio/
+studio-config.json
+studio.db
+studio-store.json
+studio-memory.json
+mcp-configs/
+
+# Unreal Engine generated directories
+**/Binaries/
+**/Intermediate/
+**/Saved/

@@ -1,0 +1,43 @@
+{
+  "FileVersion": 3,
+  "Version": 2,
+  "VersionName": "0.2.0",
+  "FriendlyName": "Unreal Studio Bridge",
+  "Description": "Native UE 5.9 C++ & Python bridge for Unreal Studio: dockable Slate control panel, AudioMixer submix mission WAV recorder, Output Log error capture, Outliner/Content Browser context menus, toolbar button, and heartbeat sync.",
+  "Category": "Editor",
+  "CreatedBy": "Unreal Studio",
+  "EngineVersion": "5.9.0",
+  "CanContainContent": true,
+  "IsBetaVersion": true,
+  "Installed": false,
+  "Modules": [
+    {
+      "Name": "UnrealStudioBridge",
+      "Type": "Editor",
+      "LoadingPhase": "PostEngineInit",
+      "PlatformAllowList": [
+        "Win64",
+        "Mac",
+        "Linux"
+      ]
+    }
+  ],
+  "Plugins": [
+    {
+      "Name": "PythonScriptPlugin",
+      "Enabled": true
+    },
+    {
+      "Name": "EditorScriptingUtilities",
+      "Enabled": true
+    },
+    {
+      "Name": "ModelContextProtocol",
+      "Enabled": true
+    },
+    {
+      "Name": "AllToolsets",
+      "Enabled": true
+    }
+  ]
+}

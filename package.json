@@ -1,0 +1,36 @@
+{
+  "name": "unreal-studio-ai",
+  "version": "0.1.0",
+  "description": "Local multi-bot game dev studio for Unreal Engine 5.9 + Blender 5.3 powered by OpenCode and MCP Guard Proxy.",
+  "main": "dist-electron/electron/main.js",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "dev:ui": "vite",
+    "dev:server": "tsx server/index.ts",
+    "build:ui": "vite build",
+    "build:server": "tsc -p tsconfig.server.json",
+    "build": "npm run build:ui && npm run build:server",
+    "start": "electron .",
+    "test": "tsx --test tests/core.test.ts"
+  },
+  "dependencies": {
+    "@types/three": "^0.188.0",
+    "lucide-react": "^0.544.0",
+    "react": "^19.1.1",
+    "react-dom": "^19.1.1",
+    "three": "^0.188.0",
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.18.0",
+    "@types/react": "^19.1.12",
+    "@types/react-dom": "^19.1.9",
+    "@types/ws": "^8.18.1",
+    "@vitejs/plugin-react": "^5.0.2",
+    "electron": "^45.8.2",
+    "tsx": "^4.20.5",
+    "typescript": "^5.9.2",
+    "vite": "^7.1.5"
+  }
+}
